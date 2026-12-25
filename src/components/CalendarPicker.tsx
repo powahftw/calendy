@@ -1,4 +1,4 @@
-import React, { FC } from 'react';
+import React, { FC, useEffect, useRef } from 'react';
 import { CalendarConnection, getCalendarName } from '../hooks/useCalendarConnection';
 import { isGoogleCalendarConfigured } from '../services/CalendarService';
 import { getSelectedCalendarIds } from '../firestoreSync';
@@ -71,6 +71,18 @@ const CalendarList: FC<CalendarPickerProps> = ({ connection }) => {
 const CalendarPicker: FC<CalendarPickerProps> = (props) => {
     const { connection, variant } = props;
     const isDisconnected = connection.status === 'disconnected';
+    const requestedCalendarsRef = useRef(false);
+
+    useEffect(() => {
+        if (isDisconnected) {
+            requestedCalendarsRef.current = false;
+            return;
+        }
+        if (connection.calendars.length === 0 && !connection.calendarsLoading && !requestedCalendarsRef.current) {
+            requestedCalendarsRef.current = true;
+            void connection.loadCalendars();
+        }
+    }, [connection, isDisconnected]);
 
     const body = (
         <>

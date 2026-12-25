@@ -1,10 +1,10 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import toast from 'react-hot-toast';
 import { auth, isFirebaseConfigured } from './firebase';
-import { GoogleAuthProvider, getRedirectResult, onAuthStateChanged, signInWithPopup, signInWithRedirect, signOut as fbSignOut, User } from 'firebase/auth';
+import { GoogleAuthProvider, getRedirectResult, onAuthStateChanged, signInWithPopup, signInWithRedirect, signOut as fbSignOut, User, UserCredential } from 'firebase/auth';
 import { getUserFacingErrorMessage } from './utils/userFacingErrors';
 import { GOOGLE_CALENDAR_SCOPE, calendarService, isGoogleCalendarConfigured } from './services/CalendarService';
-import { clearEventCache } from './utils/eventCache';
+import { setEventCacheUser } from './utils/eventCache';
 
 interface AuthContextType {
     user: User | null;
@@ -15,6 +15,21 @@ interface AuthContextType {
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+const setCalendarUser = (user: User | null) => {
+    calendarService.setUser(user?.uid ?? null);
+    setEventCacheUser(user?.uid ?? null);
+};
+
+const seedCalendarTokenFromResult = (result: UserCredential | null) => {
+    if (!result || !isGoogleCalendarConfigured) return;
+
+    const credential = GoogleAuthProvider.credentialFromResult?.(result);
+    if (!credential?.accessToken) return;
+
+    setCalendarUser(result.user);
+    calendarService.seedAccessToken?.(result.user.uid, credential.accessToken);
+};
 
 const isSameOriginAuthDomain = (authDomain: string | undefined) => {
     if (typeof window === 'undefined' || !authDomain) return false;
@@ -52,14 +67,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         const unsubscribe = onAuthStateChanged(auth, (user) => {
             if (!isMounted) return;
+            setCalendarUser(user);
             setUser(user);
             stopLoading();
         });
 
         getRedirectResult(auth)
             .then((result) => {
-                if (!isMounted || !result?.user) return;
-                setUser(result.user);
+                if (!isMounted) return;
+                seedCalendarTokenFromResult(result);
             })
             .catch((error) => {
                 console.error("Error completing Google redirect sign-in", error);
@@ -78,9 +94,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!auth) return;
 
         try {
-            // Asking for the read-only calendar scope up front means Google
-            // Identity Services can mint calendar tokens silently afterwards,
-            // instead of popping consent on first load.
+            // Asking for the read-only calendar scope up front lets us reuse
+            // the access token Firebase returns on sign-in, instead of opening
+            // a second Google Identity Services popup immediately afterwards.
             const provider = new GoogleAuthProvider();
             provider.setCustomParameters({ prompt: 'select_account' });
             if (isGoogleCalendarConfigured) {
@@ -92,7 +108,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 return;
             }
 
-            await signInWithPopup(auth, provider);
+            const result = await signInWithPopup(auth, provider);
+            seedCalendarTokenFromResult(result);
         } catch (error) {
             console.error("Error signing in with Google", error);
             toast.error(getUserFacingErrorMessage(error, 'Failed to sign in with Google. Please try again.'));
@@ -103,11 +120,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!auth) return;
 
         try {
+            // Invalidate in-flight work before waiting for Firebase. Auth's
+            // observer also handles sign-out and account changes in other tabs.
+            setCalendarUser(null);
+            setUser(null);
             await fbSignOut(auth);
-            // Nothing calendar-related should outlive the session.
-            calendarService.clearAccessToken();
-            clearEventCache();
         } catch (error) {
+            setCalendarUser(auth.currentUser);
+            setUser(auth.currentUser);
             console.error("Error signing out", error);
             toast.error(getUserFacingErrorMessage(error, 'Failed to sign out. Please try again.'));
         }

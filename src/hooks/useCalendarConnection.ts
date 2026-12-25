@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import toast from 'react-hot-toast';
 import {
@@ -13,6 +13,7 @@ import { saveCalendarSelection, subscribeToCalendarSelection } from '../firestor
 import { getSelectedCalendarIds, type CalendarSelection } from '../firestoreSync';
 import { logger } from '../utils/logger';
 import { getUserFacingErrorMessage } from '../utils/userFacingErrors';
+import { getEventCacheGeneration } from '../utils/eventCache';
 
 export type CalendarConnectionStatus =
     /** No token yet, or the token lapsed and needs a user gesture to renew. */
@@ -21,9 +22,19 @@ export type CalendarConnectionStatus =
     | 'needs-calendar'
     | 'connected';
 
+export interface EnsureAccessOptions {
+    /**
+     * When true (explicit user gesture such as clicking "Refresh now"), GIS
+     * may open a popup to mint a fresh token. Background callers leave this
+     * false so expired tokens surface a calm Reconnect prompt instead of
+     * flashing an unsolicited popup window.
+     */
+    interactive?: boolean;
+}
+
 export interface CalendarConnection {
     status: CalendarConnectionStatus;
-    /** True once we know a token is needed but cannot be obtained silently. */
+    /** True once a fetch needed a token that could not be satisfied silently. */
     authorizationRequired: boolean;
     connecting: boolean;
     calendars: GoogleCalendar[];
@@ -32,9 +43,10 @@ export interface CalendarConnection {
     selectionLoading: boolean;
     error: string | null;
     connect: () => Promise<boolean>;
+    loadCalendars: () => Promise<void>;
     toggleCalendar: (calendar: GoogleCalendar) => Promise<boolean>;
-    /** Refreshes the token silently; used when returning to a backgrounded tab. */
-    ensureAccess: () => Promise<boolean>;
+    /** Checks for a valid token (or requests one interactively on user gesture). */
+    ensureAccess: (options?: EnsureAccessOptions) => Promise<boolean>;
 }
 
 const sortCalendars = (calendars: GoogleCalendar[]): GoogleCalendar[] => (
@@ -66,6 +78,7 @@ export const useCalendarConnection = (user: User | null): CalendarConnection => 
     const [selection, setSelection] = useState<CalendarSelection | null>(null);
     const [selectionLoading, setSelectionLoading] = useState(Boolean(userUid));
     const [error, setError] = useState<string | null>(null);
+    const calendarsRequestInFlightRef = useRef(false);
 
     useEffect(() => {
         preloadGoogleIdentityApi();
@@ -85,15 +98,49 @@ export const useCalendarConnection = (user: User | null): CalendarConnection => 
         });
     }, [userUid]);
 
-    const loadCalendars = useCallback(async () => {
-        if (!calendarService.hasValidToken()) return;
+    // Stay in sync with token changes from sign-in seeding, 401 clears, or
+    // another open tab refreshing the token in localStorage — without ever
+    // opening a background popup.
+    useEffect(() => {
+        const syncTokenState = () => {
+            calendarService.syncFromStorage?.();
+            const valid = calendarService.hasValidToken();
+            setHasToken(valid);
+            if (valid) setAuthorizationRequired(false);
+        };
 
+        syncTokenState();
+        const unsubscribe = calendarService.subscribe?.(syncTokenState);
+
+        const handleVisibility = () => {
+            if (document.visibilityState === 'visible') syncTokenState();
+        };
+
+        window.addEventListener('focus', syncTokenState);
+        document.addEventListener('visibilitychange', handleVisibility);
+        return () => {
+            unsubscribe?.();
+            window.removeEventListener('focus', syncTokenState);
+            document.removeEventListener('visibilitychange', handleVisibility);
+        };
+    }, [userUid]);
+
+    const loadCalendars = useCallback(async () => {
+        calendarService.syncFromStorage?.();
+        if (!calendarService.hasValidToken() || calendarsRequestInFlightRef.current) return;
+
+        const generation = getEventCacheGeneration();
+        const isCurrent = () => generation === getEventCacheGeneration();
+
+        calendarsRequestInFlightRef.current = true;
         setCalendarsLoading(true);
         try {
             const list = await calendarService.listCalendars();
+            if (!isCurrent()) return;
             setCalendars(sortCalendars(list));
             setError(null);
         } catch (err) {
+            if (!isCurrent()) return;
             logger.error('Failed to list Google calendars', err);
 
             if (isCalendarAuthorizationError(err)) {
@@ -103,65 +150,62 @@ export const useCalendarConnection = (user: User | null): CalendarConnection => 
             }
             setError(describeError(err, 'Could not load your calendars.'));
         } finally {
-            setCalendarsLoading(false);
+            calendarsRequestInFlightRef.current = false;
+            if (isCurrent()) setCalendarsLoading(false);
         }
     }, []);
 
     /**
-     * Tries to get a token without bothering the user. Google can still decide
-     * a popup is needed, and popup blockers reject that outside a user gesture,
-     * so a failure here just flips the UI into "reconnect" rather than erroring.
+     * Checks whether a valid token is available. In non-interactive mode (the
+     * default for background loads), an expired token flips `authorizationRequired`
+     * without triggering a GIS popup flash. Interactive mode is reserved for
+     * explicit user gestures like "Refresh now".
      */
-    const ensureAccess = useCallback(async () => {
+    const ensureAccess = useCallback(async ({ interactive = false }: EnsureAccessOptions = {}) => {
+        const generation = getEventCacheGeneration();
+        calendarService.syncFromStorage?.();
+
         if (calendarService.hasValidToken()) {
             setHasToken(true);
             setAuthorizationRequired(false);
             return true;
         }
 
+        if (!interactive) {
+            setHasToken(false);
+            setAuthorizationRequired(true);
+            return false;
+        }
+
         if (!userEmail || !isGoogleCalendarConfigured) {
+            setHasToken(false);
             setAuthorizationRequired(true);
             return false;
         }
 
         try {
             await calendarService.requestAccessToken(userEmail);
+            if (generation !== getEventCacheGeneration()) return false;
             setHasToken(true);
             setAuthorizationRequired(false);
             return true;
         } catch (err) {
-            logger.info('Silent Google Calendar token refresh failed', err);
+            if (generation !== getEventCacheGeneration()) return false;
+            logger.info('Interactive Google Calendar token refresh failed', err);
             setHasToken(false);
             setAuthorizationRequired(true);
             return false;
         }
     }, [userEmail]);
 
-    // On mount, and whenever the app comes back to the foreground, top the
-    // token up. iOS PWAs get suspended aggressively and come back with a dead
-    // token; without this the first fetch after a resume always fails.
+    // Only fetch the calendar list automatically during initial setup (when no
+    // calendar is selected yet). Once a selection exists, CalendarPicker loads
+    // the list lazily when the user opens "Change calendars".
     useEffect(() => {
-        if (!userEmail) return;
-
-        void ensureAccess();
-
-        const handleVisibility = () => {
-            if (document.visibilityState === 'visible' && !calendarService.hasValidToken()) {
-                void ensureAccess();
-            }
-        };
-
-        window.addEventListener('focus', handleVisibility);
-        document.addEventListener('visibilitychange', handleVisibility);
-        return () => {
-            window.removeEventListener('focus', handleVisibility);
-            document.removeEventListener('visibilitychange', handleVisibility);
-        };
-    }, [ensureAccess, userEmail]);
-
-    useEffect(() => {
-        if (hasToken) void loadCalendars();
-    }, [hasToken, loadCalendars]);
+        if (hasToken && !selectionLoading && !selection) {
+            void loadCalendars();
+        }
+    }, [hasToken, loadCalendars, selection, selectionLoading]);
 
     const connect = useCallback(async () => {
         if (!userUid || !userEmail) {
@@ -176,23 +220,29 @@ export const useCalendarConnection = (user: User | null): CalendarConnection => 
 
         setConnecting(true);
         setError(null);
+        const generation = getEventCacheGeneration();
+        const isCurrent = () => generation === getEventCacheGeneration();
 
         try {
             await calendarService.requestAccessToken(userEmail);
+            if (!isCurrent()) return false;
             setHasToken(true);
             setAuthorizationRequired(false);
-            await loadCalendars();
+            if (!selection) {
+                await loadCalendars();
+            }
             return true;
         } catch (err) {
+            if (!isCurrent()) return false;
             logger.error('Google Calendar connection failed', err);
             const message = describeError(err, 'Could not connect to Google Calendar.');
             setError(message);
             toast.error(message);
             return false;
         } finally {
-            setConnecting(false);
+            if (isCurrent()) setConnecting(false);
         }
-    }, [loadCalendars, userEmail, userUid]);
+    }, [loadCalendars, selection, userEmail, userUid]);
 
     const toggleCalendar = useCallback(async (calendar: GoogleCalendar) => {
         if (!userUid) return false;
@@ -256,6 +306,7 @@ export const useCalendarConnection = (user: User | null): CalendarConnection => 
         selectionLoading,
         error,
         connect,
+        loadCalendars,
         toggleCalendar,
         ensureAccess
     }), [
@@ -266,6 +317,7 @@ export const useCalendarConnection = (user: User | null): CalendarConnection => 
         connecting,
         ensureAccess,
         error,
+        loadCalendars,
         toggleCalendar,
         selection,
         selectionLoading,

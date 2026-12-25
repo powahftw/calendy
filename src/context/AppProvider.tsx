@@ -37,7 +37,8 @@ export const AppProvider: React.FC<{ user: User; children: React.ReactNode }> = 
         year: settings.year,
         startMonth: settings.startMonth,
         monthsToShow: settings.monthsToShow,
-        ensureAccess: connection.ensureAccess
+        ensureAccess: connection.ensureAccess,
+        hasToken: connection.status !== 'disconnected'
     });
     const visibleSourceEvents = useMemo(
         () => settings.hideDuplicateEvents ? deduplicateCalendarEvents(sourceEvents) : sourceEvents,

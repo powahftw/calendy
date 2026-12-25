@@ -28,6 +28,7 @@ describe('CalendarService', () => {
     beforeEach(() => {
         vi.unstubAllEnvs();
         vi.restoreAllMocks();
+        localStorage.clear();
         sessionStorage.clear();
         delete window.google;
     });
@@ -35,6 +36,7 @@ describe('CalendarService', () => {
     afterEach(() => {
         vi.unstubAllEnvs();
         vi.restoreAllMocks();
+        localStorage.clear();
         sessionStorage.clear();
         delete window.google;
     });
@@ -49,6 +51,7 @@ describe('CalendarService', () => {
         const { initTokenClient, requestAccessToken } = stubGoogleIdentity();
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await expect(service.requestAccessToken('user@example.com')).resolves.toBe('granted-token');
 
         expect(initTokenClient).toHaveBeenCalledWith(expect.objectContaining({
@@ -61,16 +64,62 @@ describe('CalendarService', () => {
         expect(requestAccessToken).toHaveBeenCalledWith({ prompt: '' });
     });
 
-    it('reuses a token stored in sessionStorage across instances', async () => {
+    it('reuses a token stored in localStorage across instances and tabs', async () => {
         const { CalendarService } = await importCalendarService();
         stubGoogleIdentity();
 
         const first = new CalendarService();
+        first.setUser('user-1');
         await first.requestAccessToken('user@example.com');
 
-        // A reload - or an iOS PWA restore - builds a fresh instance.
+        // A reload, new tab, or iOS PWA restore builds a fresh instance.
         const second = new CalendarService();
+        second.setUser('user-1');
         expect(second.hasValidToken()).toBe(true);
+    });
+
+    it('seeds a token obtained from Firebase sign-in without invoking GIS', async () => {
+        const { CalendarService } = await importCalendarService();
+        const { initTokenClient } = stubGoogleIdentity();
+        const listener = vi.fn();
+
+        const service = new CalendarService();
+        const unsubscribe = service.subscribe(listener);
+        service.seedAccessToken('user-1', 'firebase-oauth-token');
+
+        expect(service.hasValidToken()).toBe(true);
+        await expect(service.requestAccessToken('user@example.com')).resolves.toBe('firebase-oauth-token');
+        expect(initTokenClient).not.toHaveBeenCalled();
+        expect(listener).toHaveBeenCalled();
+        unsubscribe();
+    });
+
+    it('syncs tokens refreshed or cleared by another tab via storage events', async () => {
+        const { CalendarService } = await importCalendarService();
+        const service = new CalendarService();
+        service.setUser('user-1');
+        const listener = vi.fn();
+        const unsubscribe = service.subscribe(listener);
+
+        expect(service.hasValidToken()).toBe(false);
+
+        const stored = JSON.stringify({
+            userUid: 'user-1',
+            token: 'other-tab-token',
+            expiresAt: Date.now() + 3600_000
+        });
+        localStorage.setItem('calendy_gcal_token', stored);
+        window.dispatchEvent(new StorageEvent('storage', { key: 'calendy_gcal_token', newValue: stored }));
+
+        expect(service.hasValidToken()).toBe(true);
+        expect(listener).toHaveBeenCalledTimes(1);
+
+        localStorage.removeItem('calendy_gcal_token');
+        window.dispatchEvent(new StorageEvent('storage', { key: 'calendy_gcal_token', newValue: null }));
+
+        expect(service.hasValidToken()).toBe(false);
+        expect(listener).toHaveBeenCalledTimes(2);
+        unsubscribe();
     });
 
     it('coalesces concurrent token requests into one popup', async () => {
@@ -78,6 +127,7 @@ describe('CalendarService', () => {
         const { initTokenClient } = stubGoogleIdentity();
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await Promise.all([
             service.requestAccessToken('user@example.com'),
             service.requestAccessToken('user@example.com')
@@ -86,11 +136,62 @@ describe('CalendarService', () => {
         expect(initTokenClient).toHaveBeenCalledTimes(1);
     });
 
+    it('does not restore a token until its owner is authenticated', async () => {
+        const { CalendarService } = await importCalendarService();
+        stubGoogleIdentity();
+        const first = new CalendarService();
+        first.setUser('user-1');
+        await first.requestAccessToken('first@example.com');
+        const second = new CalendarService();
+        expect(second.hasValidToken()).toBe(false);
+        second.setUser('user-2');
+        expect(second.hasValidToken()).toBe(false);
+        expect(localStorage.getItem('calendy_gcal_token')).toBeNull();
+    });
+
+    it('rejects late consent after logout without restoring the token', async () => {
+        const { CalendarService } = await importCalendarService();
+        let finish!: (response: { access_token: string }) => void;
+        window.google = { accounts: { oauth2: { initTokenClient: (config) => {
+            finish = config.callback;
+            return { requestAccessToken: vi.fn() };
+        } } } };
+        const service = new CalendarService();
+        service.setUser('user-1');
+        const pending = service.requestAccessToken('first@example.com');
+        const rejected = expect(pending).rejects.toThrow('session changed');
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        service.setUser(null);
+        finish({ access_token: 'old-token' });
+        await rejected;
+        expect(service.hasValidToken()).toBe(false);
+        expect(localStorage.getItem('calendy_gcal_token')).toBeNull();
+    });
+
+    it('ignores an old account\'s API error without clearing the new token', async () => {
+        const { CalendarService } = await importCalendarService();
+        stubGoogleIdentity();
+        let finish!: (response: unknown) => void;
+        vi.stubGlobal('fetch', vi.fn(() => new Promise((resolve) => { finish = resolve; })));
+        const service = new CalendarService();
+        service.setUser('user-1');
+        await service.requestAccessToken('first@example.com');
+        const pending = service.listCalendars();
+        const rejected = expect(pending).rejects.toThrow('session changed');
+        service.setUser('user-2');
+        await service.requestAccessToken('second@example.com');
+        finish({ ok: false, status: 401, text: async () => 'old token expired' });
+        await rejected;
+        expect(service.hasValidToken()).toBe(true);
+        expect(JSON.parse(localStorage.getItem('calendy_gcal_token')!).userUid).toBe('user-2');
+    });
+
     it('rejects with an authorization error when Google declines', async () => {
         const { CalendarAuthorizationRequiredError, CalendarService } = await importCalendarService();
         stubGoogleIdentity({ error: 'access_denied', error_description: 'Denied' });
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await expect(service.requestAccessToken('user@example.com'))
             .rejects.toBeInstanceOf(CalendarAuthorizationRequiredError);
     });
@@ -100,6 +201,7 @@ describe('CalendarService', () => {
         const { initTokenClient } = stubGoogleIdentity();
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await expect(service.listCalendars()).rejects.toBeInstanceOf(CalendarAuthorizationRequiredError);
         expect(initTokenClient).not.toHaveBeenCalled();
     });
@@ -116,6 +218,7 @@ describe('CalendarService', () => {
         vi.stubGlobal('fetch', fetchMock);
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await service.requestAccessToken('user@example.com');
 
         const events = await service.listEvents('cal-1', '2026-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z');
@@ -138,6 +241,7 @@ describe('CalendarService', () => {
         vi.stubGlobal('fetch', fetchMock);
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await service.requestAccessToken('user@example.com');
 
         const calendars = await service.listCalendars();
@@ -156,6 +260,7 @@ describe('CalendarService', () => {
         }));
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await service.requestAccessToken('user@example.com');
         expect(service.hasValidToken()).toBe(true);
 
@@ -179,6 +284,7 @@ describe('CalendarService', () => {
         }));
 
         const service = new CalendarService();
+        service.setUser('user-1');
         await service.requestAccessToken('user@example.com');
 
         try {
