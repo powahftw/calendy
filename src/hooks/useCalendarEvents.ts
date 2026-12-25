@@ -4,11 +4,14 @@ import {
     isCalendarAuthorizationError,
     isCalendarRateLimitError
 } from '../services/CalendarService';
+import type { EnsureAccessOptions } from './useCalendarConnection';
 import { CalendarEvent, toCalendarEvents } from '../utils/calendarEvents';
 import {
     EVENT_CACHE_TTL_MS,
+    getEventCacheGeneration,
     isCacheFresh,
     readCachedEvents,
+    subscribeToEventCache,
     writeCachedEvents
 } from '../utils/eventCache';
 import { logger } from '../utils/logger';
@@ -44,8 +47,10 @@ interface UseCalendarEventsOptions {
     year: number;
     startMonth: number;
     monthsToShow: number;
-    /** Attempts a silent token refresh before fetching. */
-    ensureAccess: () => Promise<boolean>;
+    /** Checks for a valid token (or requests one interactively on explicit refresh). */
+    ensureAccess: (options?: EnsureAccessOptions) => Promise<boolean>;
+    /** Triggers a background load when a lapsed token is restored. */
+    hasToken?: boolean;
 }
 
 const collectCached = (calendarId: string, years: number[]) => {
@@ -87,7 +92,8 @@ export const useCalendarEvents = ({
     year,
     startMonth,
     monthsToShow,
-    ensureAccess
+    ensureAccess,
+    hasToken
 }: UseCalendarEventsOptions): CalendarEventsState => {
     const [events, setEvents] = useState<CalendarEvent[]>([]);
     const [loading, setLoading] = useState(false);
@@ -99,6 +105,12 @@ export const useCalendarEvents = ({
     // guard, and a superseded response is never written to state.
     const inFlightKeyRef = useRef<string | null>(null);
     const latestRequestRef = useRef(0);
+    const prevHasTokenRef = useRef(hasToken);
+
+    useEffect(() => () => {
+        latestRequestRef.current += 1;
+        inFlightKeyRef.current = null;
+    }, []);
 
     const years = useMemo(
         () => getViewYears(year, startMonth, monthsToShow),
@@ -117,8 +129,13 @@ export const useCalendarEvents = ({
 
     const load = useCallback(async (force: boolean) => {
         if (calendarIds.length === 0) {
+            latestRequestRef.current += 1;
+            inFlightKeyRef.current = null;
             setEvents([]);
             setLastFetchedAt(null);
+            setLoading(false);
+            setRefreshing(false);
+            setError(null);
             return;
         }
 
@@ -127,7 +144,9 @@ export const useCalendarEvents = ({
         if (inFlightKeyRef.current === requestKey) return;
 
         const requestId = ++latestRequestRef.current;
-        const isCurrent = () => latestRequestRef.current === requestId;
+        const generation = getEventCacheGeneration();
+        const isCurrent = () => latestRequestRef.current === requestId
+            && generation === getEventCacheGeneration();
 
         const cachedByCalendar = calendarIds.map((id) => ({ id, ...collectCached(id, years) }));
         const cachedEvents = cachedByCalendar.flatMap(({ id, events: cached }) => (
@@ -146,6 +165,9 @@ export const useCalendarEvents = ({
         if (hasAnyCache) {
             setEvents(cachedEvents);
             setLastFetchedAt(oldestFetchedAt);
+        } else {
+            setEvents([]);
+            setLastFetchedAt(null);
         }
 
         if (fetches.length === 0) {
@@ -158,7 +180,11 @@ export const useCalendarEvents = ({
         else setLoading(true);
 
         try {
-            const hasAccess = await ensureAccess();
+            // Only allow an interactive OAuth popup on an explicit user-triggered
+            // refresh (`force === true`). Background loads check silently and let
+            // the UI offer a Reconnect button if the token has expired.
+            const hasAccess = await ensureAccess({ interactive: force });
+            if (!isCurrent()) return;
             if (!hasAccess) {
                 if (isCurrent() && !hasAnyCache) {
                     setError('Reconnect Google Calendar to load your events.');
@@ -175,6 +201,8 @@ export const useCalendarEvents = ({
                 })
             );
 
+            // Logout, unmount, or an account/range change invalidates this work.
+            if (!isCurrent()) return;
             for (const fetched of fetchedYears) {
                 writeCachedEvents(fetched.id, fetched.year, fetched.events, fetchedAt);
             }
@@ -219,6 +247,39 @@ export const useCalendarEvents = ({
         // when the array identity changes but its contents do not.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [calendarIdsKey, yearsKey]);
+
+    // When a lapsed token is restored (user clicked Reconnect, or another tab
+    // refreshed it), load any missing or stale years immediately.
+    useEffect(() => {
+        const wasMissingToken = prevHasTokenRef.current === false;
+        prevHasTokenRef.current = hasToken;
+        if (wasMissingToken && hasToken) {
+            void load(false);
+        }
+    }, [hasToken, load]);
+
+    // When another tab refreshes cached events in localStorage, adopt them
+    // immediately so this tab stays fresh without issuing a duplicate fetch.
+    useEffect(() => {
+        if (calendarIds.length === 0) return;
+
+        return subscribeToEventCache(() => {
+            const cachedByCalendar = calendarIds.map((id) => ({ id, ...collectCached(id, years) }));
+            const hasAnyCache = cachedByCalendar.some(({ hasAnyCache: hasCache }) => hasCache);
+            if (!hasAnyCache) return;
+
+            setEvents(cachedByCalendar.flatMap(({ id, events: cached }) => (
+                calendarIds.length === 1 ? cached : namespaceEvents(cached, id)
+            )));
+            const cachedDates = cachedByCalendar
+                .map(({ oldestFetchedAt }) => oldestFetchedAt)
+                .filter((value): value is number => value !== null);
+            setLastFetchedAt(cachedDates.length ? Math.min(...cachedDates) : null);
+
+            const hasStale = cachedByCalendar.some(({ staleYears }) => staleYears.length > 0);
+            if (!hasStale) setError(null);
+        });
+    }, [calendarIds, calendarIdsKey, years, yearsKey]);
 
     useEffect(() => {
         if (calendarIds.length === 0) return;

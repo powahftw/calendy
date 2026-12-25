@@ -18,7 +18,7 @@
     "@floating-ui/react": "^0.27.20",
     "@fontsource/inter": "^5.2.8",
     "@fontsource/oswald": "^5.2.8",
-    "firebase": "^12.7.0",
+    "firebase": "^12.19.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-hot-toast": "^2.6.0"

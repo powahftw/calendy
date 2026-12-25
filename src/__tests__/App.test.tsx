@@ -3,7 +3,8 @@ import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { User } from 'firebase/auth';
 import App from '../App';
 import type { GoogleCalendar, GoogleEvent } from '../services/CalendarService';
-import { clearEventCache } from '../utils/eventCache';
+import { setEventCacheUser, clearEventCache, writeCachedEvents } from '../utils/eventCache';
+import { toCalendarEvents } from '../utils/calendarEvents';
 import type { CalendarSelection } from '../firestoreSync';
 
 vi.mock('../firebase', () => ({
@@ -127,6 +128,7 @@ const signedInUser = { uid: 'test-user', email: 'user@example.com', displayName:
 
 describe('Calendy read-only planner', () => {
     beforeEach(() => {
+        setEventCacheUser('test-user');
         localStorage.clear();
         sessionStorage.clear();
         clearEventCache();
@@ -161,12 +163,12 @@ describe('Calendy read-only planner', () => {
 
     it('offers to connect when there is no calendar token yet', async () => {
         hasToken = false;
-        mockRequestAccessToken.mockRejectedValueOnce(new Error('needs consent'));
         mockAuthValue.user = signedInUser;
         render(<App />);
 
         expect(await screen.findByText('Connect your calendar')).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /Connect Google Calendar/i })).toBeInTheDocument();
+        expect(mockRequestAccessToken).not.toHaveBeenCalled();
     });
 
     it('saves the picked calendar and renders the year', async () => {
@@ -187,6 +189,7 @@ describe('Calendy read-only planner', () => {
 
     describe('with a calendar already selected', () => {
         beforeEach(() => {
+            setEventCacheUser('test-user');
             storedSelection = { calendarId: 'travel-cal', calendarSummary: 'Travel' };
             mockAuthValue.user = signedInUser;
         });
@@ -277,15 +280,26 @@ describe('Calendy read-only planner', () => {
             expect(screen.queryByText('🏨 Hotel do Mar')).not.toBeInTheDocument();
         });
 
-        it('keeps the grid and offers to reconnect when the token has lapsed', async () => {
+        it('keeps the grid and offers to reconnect when the token has lapsed without auto-popping OAuth', async () => {
             hasToken = false;
-            mockRequestAccessToken.mockRejectedValue(new Error('needs consent'));
             render(<App />);
 
             // The calendar is still chosen, so the picker must not take over.
             expect(await screen.findByText('Jul')).toBeInTheDocument();
             expect(screen.queryByText('Connect your calendar')).not.toBeInTheDocument();
-            expect(screen.getByRole('button', { name: /^Reconnect$/i })).toBeInTheDocument();
+            expect(await screen.findByRole('button', { name: /^Reconnect$/i })).toBeInTheDocument();
+            expect(mockRequestAccessToken).not.toHaveBeenCalled();
+        });
+
+        it('renders fresh cached events without a popup or reconnect banner even after the token expires', async () => {
+            hasToken = false;
+            writeCachedEvents('travel-cal', YEAR, toCalendarEvents(GOOGLE_EVENTS), Date.now());
+            render(<App />);
+
+            expect(await screen.findAllByText('Lisbon')).toHaveLength(3);
+            expect(screen.queryByRole('button', { name: /^Reconnect$/i })).not.toBeInTheDocument();
+            expect(mockRequestAccessToken).not.toHaveBeenCalled();
+            expect(mockListEvents).not.toHaveBeenCalled();
         });
 
         it('opens a selectable Markdown preview with download and close actions', async () => {
@@ -338,9 +352,12 @@ describe('Calendy read-only planner', () => {
             render(<App />);
             await screen.findAllByText('Lisbon');
 
+            // Calendars are lazy-loaded only when the user opens Change calendars.
+            expect(mockListCalendars).not.toHaveBeenCalled();
+
             fireEvent.click(screen.getByRole('button', { name: /^Settings$/i }));
             fireEvent.click(await screen.findByRole('button', { name: /Change calendars/i }));
-            fireEvent.click(screen.getByText('Federico'));
+            fireEvent.click(await screen.findByText('Federico'));
 
             await waitFor(() => {
                 expect(mockSaveCalendarSelection).toHaveBeenCalledWith(

@@ -42,7 +42,7 @@ function App() {
   }
 
   return (
-    <AppProvider user={user}>
+    <AppProvider key={user.uid} user={user}>
       <AppToaster />
       <PlannerView user={user} signOut={signOut} />
     </AppProvider>

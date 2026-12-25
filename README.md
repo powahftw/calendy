@@ -5,6 +5,11 @@ Built upon the idea of [calendar by neatnik](https://source.tube/neatnik/calenda
 
 A publicly hosted version is available at [calendy-79636.web.app](https://calendy-79636.web.app/) if you want to play with it.
 
+**A Google account is required.** There is no guest mode or manual calendar import.
+Self-deploying gives you your own copy, but it still uses Google Calendar and Firebase.
+Access to the hosted version depends on its Google OAuth configuration; use the steps
+below to run a personal copy with your own account.
+
 <img src="./public/calendy.png" alt="Calendy app icon" width="120" />
 
 ![Calendy screenshot](./screenshot.png)
@@ -45,65 +50,122 @@ series so the same meaning follows you across devices.
 
 ## Data
 
-- **Events** are fetched from the Google Calendar API and cached in `localStorage` for 30
-  minutes, per calendar and per year. They are never written to a server.
+- **Events** are fetched directly from Google Calendar and cached in the browser per
+  signed-in user, calendar and year. After 1 hour they are considered stale and
+  refreshed while the app is in use; this is not an automatic deletion deadline.
+  The event cache is kept across reloads for the same user, synced across open
+  tabs, and cleared on logout or account changes. Pending requests cannot refill
+  it after the session ends. Calendy does not copy event contents to Firestore
+  or another app server.
+- **Calendar access tokens** are kept in `localStorage`, tied to the signed-in user,
+  shared across open tabs for up to an hour, and cleared on logout or account changes.
 - **Event style overrides** are cached locally by calendar and event/series ID, then synced
   to an owner-only Firestore document after a short debounce. They contain no titles, dates,
   times, or other event contents.
 - **Settings** - theme, view range, and which calendar you picked - are also stored in
   Firestore, so they follow you across devices.
 
-## Getting Started
+## Run your own copy
 
-1. **Install and run locally**
-   ```bash
-   npm install
-   npm run dev
-   ```
-2. **Firebase configuration** (required - sign-in is required)
-   - Create a project at [Firebase Console](https://console.firebase.google.com/).
-   - Enable **Google Sign-in** in Authentication.
-   - Create a **Firestore Database**.
-   - Create a `.env.local` file based on `.env.example`.
-   - Deploy the bundled `firestore.rules` before exposing the app publicly.
-3. **Google Calendar access** (required - it is the only data source)
-   - Enable the **Google Calendar API** in Google Cloud, create a Web OAuth client, and add
-     your authorized origins/domains.
-   - Set `VITE_GOOGLE_CALENDAR_CLIENT_ID`.
-   - Calendy only ever requests `calendar.readonly`: it can read your calendars and events,
-     and can never create, modify or delete anything. The scope is requested at sign-in, so
-     tokens can then be refreshed silently.
-   - `calendar.readonly` is a **sensitive** scope. Keep the OAuth consent screen in *Testing*
-     and add each person who signs in as a test user; publishing would require Google's
-     verification review.
-4. **Quality checks**
-   ```bash
-   npm run lint
-   npm run typecheck
-   npm run test:unit
-   ```
+You need a Google account, Git and **Node.js 22.12 or newer**. The simplest setup uses
+Firebase Hosting, Firebase Authentication and Firestore in one project.
+Replace `YOUR_PROJECT_ID` below with your Firebase project's actual ID.
 
-## Deploying
-
-`firebase.json` defines two Hosting sites in the same Firebase project:
-
-| Site | Purpose |
-| --- | --- |
-| `calendy-79636` | Production. Deployed by `firebase-hosting-merge.yml` on push to `master`. |
-| `calendy-readonly` | Test deploy, independent of production. Deployed by `firebase-hosting-readonly-test.yml`. |
-
-To create the test site once:
+### 1. Download and install
 
 ```bash
-firebase hosting:sites:create calendy-readonly
+git clone https://github.com/powahftw/calendy.git
+cd calendy
+npm ci
 ```
 
-Then add `https://calendy-readonly.web.app` to **Authentication → Settings → Authorized
-domains** in Firebase, and to the **Authorised JavaScript origins** of the Google Cloud
-OAuth client. Deploy manually with:
+### 2. Set up Firebase
+
+In the [Firebase Console](https://console.firebase.google.com/):
+
+- Create a project and register a **Web app** under **Project settings → General**.
+- Enable **Authentication → Sign-in method → Google**, choosing a support email.
+- Create the default **Cloud Firestore** database in **production mode** (not test mode).
+- Copy `.env.example` to `.env.local`. Fill all `VITE_FIREBASE_*` values using the Web
+  app's configuration. You do not need to enable Cloud Storage.
+
+### 3. Allow Google Calendar access
+
+Open the **same project** in [Google Cloud Console](https://console.cloud.google.com/).
+
+- Enable **Google Calendar API** under **APIs & Services → Library**.
+- In **Google Auth Platform**, complete the app name, support email and contact details.
+  Set the audience to **External**, keep publishing status **Testing**, and add your
+  Google email under **Test users**. Add anyone else who will use your personal copy.
+- Under **Data Access**, add `https://www.googleapis.com/auth/calendar.readonly`.
+- Under **Clients**, open the Web client used by Firebase's Google sign-in provider
+  (its client ID is shown in Firebase Authentication's Google provider settings).
+  Use that same client ID for `VITE_GOOGLE_CALENDAR_CLIENT_ID` in `.env.local`.
+- Add these **Authorized JavaScript origins**:
+  `http://localhost:5173`, `https://YOUR_PROJECT_ID.web.app`, and
+  `https://YOUR_PROJECT_ID.firebaseapp.com`.
+- Keep/add these **Authorized redirect URIs**:
+  `https://YOUR_PROJECT_ID.web.app/__/auth/handler` and
+  `https://YOUR_PROJECT_ID.firebaseapp.com/__/auth/handler`.
+- Back in Firebase **Authentication → Settings → Authorized domains**, add
+  `localhost`, `YOUR_PROJECT_ID.web.app`, and `YOUR_PROJECT_ID.firebaseapp.com`
+  if they are not already listed. Enter domains here without `https://`.
+
+Testing is suitable for a personal copy: only listed testers can connect, and Google
+asks them to authorize again after seven days. For a public app, configure production
+access and complete Google's applicable sensitive-scope verification process.
+See [Google's audience settings](https://support.google.com/cloud/answer/15549945).
+
+### 4. Choose your Hosting site and run locally
+
+In `firebase.json`, the `hosting` array currently contains the maintainer's two sites.
+**Keep only its first object**, change its `site` from `calendy-79636` to your
+`YOUR_PROJECT_ID`, and keep its headers, rewrites and `public: "dist"` unchanged.
+Firebase creates a default Hosting site with the same ID as the project; you do not
+need the maintainer's `calendy-readonly` site.
+
+Sign in to the Firebase CLI and deploy the included database rules:
 
 ```bash
-firebase deploy --only hosting:calendy-readonly
+npx firebase login
+npx firebase deploy --project YOUR_PROJECT_ID --only firestore:rules
+npm run dev
+```
+
+Open `http://localhost:5173`, sign in with a listed test account, allow read-only
+Calendar access and choose the calendars to display. Restart the development server
+after changing `.env.local`.
+
+### 5. Publish your copy
+
+```bash
+npm run build
+npx firebase deploy --project YOUR_PROJECT_ID --only hosting
+```
+
+Open `https://YOUR_PROJECT_ID.web.app`. Rebuild and deploy again after changing
+configuration or code. Keep `.env.local` out of Git; never put a client secret or
+service-account private key into a `VITE_*` variable, since those values go into the browser.
+
+**Common setup problems:** “Access blocked” usually means your account is missing
+from Test users; `auth/unauthorized-domain` means the domain is missing from Firebase;
+`redirect_uri_mismatch` means the exact handler URL is missing from the OAuth client;
+“insufficient permissions” when saving settings means the bundled Firestore rules
+have not been deployed to the same project. “Sign-in Unavailable” means a Firebase
+value is missing from `.env.local` when the app is built.
+
+The bundled GitHub deployment workflows target the maintainer's sites. They are not
+needed for these manual steps. If you enable Actions in a fork, first change their
+Hosting targets and configure your own Firebase service-account and `VITE_*` secrets;
+otherwise leave the deployment workflows disabled.
+
+## Development checks
+
+```bash
+npm run lint
+npm run typecheck
+npx vitest run
+npm run build
 ```
 
 ## Tech Stack

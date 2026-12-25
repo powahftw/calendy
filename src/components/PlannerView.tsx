@@ -22,9 +22,11 @@ const PlannerView: React.FC<PlannerViewProps> = ({ user, signOut }) => {
 
     // The picker only takes over when there is genuinely nothing to draw. A
     // lapsed token is not that: the cached events are still worth looking at,
-    // so the grid stays up and the banner offers to reconnect instead.
+    // so the grid stays up and the banner offers to reconnect only once a
+    // refresh actually needs a token.
     const needsCalendar = !connection.selection && !connection.selectionLoading;
     const isDisconnected = connection.status === 'disconnected';
+    const showReconnectBanner = Boolean(error) || connection.authorizationRequired;
 
     return (
         <div className="app-container">
@@ -37,7 +39,7 @@ const PlannerView: React.FC<PlannerViewProps> = ({ user, signOut }) => {
                 <CalendarPicker connection={connection} variant="full" />
             ) : (
                 <>
-                    {(error || isDisconnected) && (
+                    {showReconnectBanner && (
                         <div className="planner-banner" role="status">
                             {/* With events cached, nothing sets an error - the
                                 banner is the only sign access has lapsed. */}
